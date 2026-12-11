@@ -4,7 +4,7 @@
     {
       "title": "에이전트 알림 설정",
       "command": "mod.open",
-      "args": { "name": "agent-alerts" },
+      "args": { "name": "agent-notify" },
       "words": "slack discord 알림 notify agent alerts 웹훅 webhook 채널"
     }
   ]

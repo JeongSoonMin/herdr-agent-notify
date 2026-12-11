@@ -114,7 +114,7 @@ export default class AgentAlerts extends View {
   // ------------------------------------------------------------- settings
 
   openSettings() {
-    openOverlay({ mod: "agent-alerts", kind: "dialog", width: 480, height: 560 });
+    openOverlay({ mod: "agent-notify", kind: "dialog", width: 480, height: 560 });
   }
 
   addChannel() {
@@ -220,7 +220,7 @@ export default class AgentAlerts extends View {
       ? `채널 ${enabled}개 · 감시 중`
       : "채널 없음 — 눌러서 등록";
     return h_flex()
-      .id("agent-alerts-chip")
+      .id("agent-notify-chip")
       .size_full()
       .items_center()
       .gap(7)
@@ -270,7 +270,7 @@ export default class AgentAlerts extends View {
     };
 
     return v_flex()
-      .id("agent-alerts-settings")
+      .id("agent-notify-settings")
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key === "escape") {

@@ -8,7 +8,7 @@ A Herdr sidebar mod that watches agent statuses and pushes Slack/Discord webhook
 
 - **Sidebar chip (30px block, `min 24 / max 48`):** a bell icon + "에이전트 알림" label. Sub-line shows either the last alert (`응답 필요 · <app> · 방금`) or "채널 없음 — 눌러서 등록" when no channels are registered. Clicking it opens the settings dialog. In rail mode (< 160px) it collapses to the bell alone.
 - **Settings dialog (overlay, ~320×460):** title + 닫기; a one-line description; three toggles — notify on `blocked` (default on), notify on `done` (default on), toast on send failure (default off); a "등록된 채널" list where each row shows a type badge (Slack/Discord), the masked URL (`maskUrl`: keeps host + first path segment, masks the token tail), and Test / enable-disable / delete buttons with inline confirm; finally a "채널 추가" form — URL input (placeholder shows both webhook examples), an auto-detect hint, and an 추가 button. Invalid or duplicate URLs show an inline error instead of being added.
-- **Command palette entry:** `mod.json` declares `"place": "none"` plus a palette item ("에이전트 알림 설정", command `mod.open`, args `{name: "agent-alerts"}`, search words including slack/discord/알림/웹훅/webhook) so the dialog is reachable even in layouts without the block.
+- **Command palette entry:** `mod.json` declares `"place": "none"` plus a palette item ("에이전트 알림 설정", command `mod.open`, args `{name: "agent-notify"}`, search words including slack/discord/알림/웹훅/webhook) so the dialog is reachable even in layouts without the block.
 
 ## How it works
 
@@ -25,14 +25,14 @@ A Herdr sidebar mod that watches agent statuses and pushes Slack/Discord webhook
 
 ### Watcher & UI (`main.js`)
 
-- `startWatcher(cx)` spawns one long-lived task: loop { `cx.sleep(5000)` → read prefs/channels → `agents()` → `diffTransitions` against a closure-local `prev` snapshot }. On events: write `agent-alerts.last` (chip label), then POST to every enabled channel; collect failures and optionally `notify()` an error toast. The loop breaks when the build is replaced/closed (stale-context errors match `/no longer valid|reloaded|closed/i`).
+- `startWatcher(cx)` spawns one long-lived task: loop { `cx.sleep(5000)` → read prefs/channels → `agents()` → `diffTransitions` against a closure-local `prev` snapshot }. On events: write `agent-notify.last` (chip label), then POST to every enabled channel; collect failures and optionally `notify()` an error toast. The loop breaks when the build is replaced/closed (stale-context errors match `/no longer valid|reloaded|closed/i`).
 - Guarded start: the watcher only spawns from a docked copy (`!checking()` path) and never from overlay copies (`props().overlay`), so opening the dialog doesn't double-run sends.
-- Settings I/O: `getPrefs()/setPrefs()` over shared key `agent-alerts.prefs`; channels array under `agent-alerts.channels` (each `{id, type, url, enabled}`); last-alert label under `agent-alerts.last`. All via Herdr `shared()/setShared()` — persisted to `shared.json`, readable by other mods.
+- Settings I/O: `getPrefs()/setPrefs()` over shared key `agent-notify.prefs`; channels array under `agent-notify.channels` (each `{id, type, url, enabled}`); last-alert label under `agent-notify.last`. All via Herdr `shared()/setShared()` — persisted to `shared.json`, readable by other mods.
 - The URL input tracks its value through an `Input.on("change")` handler into view state (`this.urlText`) rather than reading the widget at click time; Test runs inside its own `cx.spawn(async acx => …)` so the async fetch never touches a stale sync context.
 
 ## Rebuilding from scratch
 
-1. Scaffold `mods/agent-alerts/{mod.json, main.js, logic.js}` per Herdr's AGENTS.md (gpui-kit View + `herdr` module imports only; no HTML/CSS/webview/setTimeout).
+1. Scaffold `mods/agent-notify/{mod.json, main.js, logic.js}` per Herdr's AGENTS.md (gpui-kit View + `herdr` module imports only; no HTML/CSS/webview/setTimeout).
 2. Implement `logic.js` first — it is pure and unit-testable with Node (`package.json` with `"type": "module"`); cover detectType, diffTransitions baseline/catchup/suppression rules, and payload shapes before touching UI.
 3. Build the chip + dialog in `main.js`; keep all async work inside `cx.spawn`.
 4. Mount a block in a layout (`place: "none` never auto-docks), run `herdr-app check`, then live-test with a fake agent script emitting OSC 7501 (`printf '\033]7501;state=working\007'` … `blocked`) launched via `herdr-app do tab.new --argv '[…]'` — plain `hc run` sub-agents never appear in `agents()`.
