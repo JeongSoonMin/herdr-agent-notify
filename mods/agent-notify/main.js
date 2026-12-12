@@ -1,6 +1,6 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
-import { agents, appHome, checking, closeOverlay, notify, openOverlay, props, readTextFile, setShared, shared, theme, writeTextFile } from "herdr";
+import { agents, appHome, checking, closeOverlay, notify, openOverlay, props, readTextFile, run, setShared, shared, theme, writeTextFile } from "herdr";
 import {
   detectType, maskUrl, diffTransitions, payloadFor, buildTestPayload, postJson, statusLabel, formatElapsed,
 } from "./logic.js";
@@ -206,7 +206,13 @@ export default class AgentAlerts extends View {
           if (events.length === 0) continue;
 
           const last = events[events.length - 1];
-          setShared(LAST_KEY, { ts: Date.now(), label: `${statusLabel(last.to)} · ${last.agent.app || "agent"}` });
+          setShared(LAST_KEY, {
+            ts: Date.now(),
+            label: `${statusLabel(last.to)} · ${last.agent.app || "agent"}`,
+            status: last.to ?? null,
+            pane: last.pane ?? null,
+            address: last.address ?? null,
+          });
 
           if (channels.length > 0) {
             const failures = [];
@@ -363,27 +369,62 @@ export default class AgentAlerts extends View {
     const channels = getChannels();
     const enabled = channels.filter((c) => c.enabled !== false).length;
     const last = shared(LAST_KEY);
-    const sub = enabled > 0
-      ? `${enabled} channel${enabled === 1 ? "" : "s"} · watching`
-      : "No channels — click to add";
+    // LLMon-header style single row: status square + title + compact summary
+    // badge on the left, ghost icon button on the right. The freshest event wins
+    // the badge; everything else lives in the tooltip.
+    const freshLast = Boolean(last?.label) && Date.now() - (last.ts ?? 0) < CATCHUP_MS;
+    // Fresh alerts carrying a pane/address make the row click-to-focusable.
+    const actionable = freshLast && Boolean(last.pane || last.address);
+    const badge = freshLast
+      ? `${last.label} · ${formatElapsed(last.ts, Date.now())}`
+      : enabled > 0 ? "watching" : "off";
+    const tipParts = ["Agent alerts — Slack/Discord webhook when an agent needs a response or finishes"];
+    tipParts.push(enabled > 0 ? `${enabled} channel${enabled === 1 ? "" : "s"} watching` : "No channels yet");
+    if (last?.label) tipParts.push(`Last: ${last.label} · ${formatElapsed(last.ts, Date.now())}`);
     return h_flex()
       .id("agent-notify-chip")
       .size_full()
-      .items_center()
-      .gap(7)
+      .min_h(35)
       .px(12)
-      .cursor_pointer()
-      .hover((s) => s.opacity(0.85))
-      .on_click(() => this.openSettings())
-      .tooltip("Agent alerts: Slack/Discord webhook when an agent needs a response or finishes")
-      .child(div().text_size(9).text_color(enabled > 0 ? t.accent : t.dim).child("●"))
-      .child(v_flex().flex_1().min_w(0)
-        .child(div().text_size(11.5).font_medium().child("Agent alerts"))
-        .child(div().text_size(10).text_color(t.dim).truncate().child(sub)))
-      .when(Boolean(last?.label), (el) => el.child(
-        div().text_size(9.5).text_color(t.dim)
-          .child(`${last.label} · ${formatElapsed(last.ts, Date.now())}`),
-      ));
+      .items_center()
+      .justify_between()
+      .gap(6)
+      .rounded(6)
+      .text_size(11.5)
+      .font_medium()
+      .text_color(t.dim)
+      .when(actionable, (el) => el.cursor_pointer())
+      .hover((s) => s.bg(t.hover))
+      // Row click jumps to the alerted terminal while an alert is fresh; in the
+      // waiting state (watching/off or a stale entry) it deliberately does nothing.
+      .on_click(() => {
+        const l = shared(LAST_KEY);
+        if (!l?.label || !l.ts || Date.now() - l.ts >= CATCHUP_MS) return;
+        try {
+          if (l.pane) run("pane.focus", { pane: l.pane });
+          else if (l.address) run("pane.focus", { terminal: l.address });
+        } catch {}
+      })
+      .tooltip(tipParts.join(" · "))
+      .child(
+        h_flex().gap(6).min_w(0).items_center()
+          .child(div().w(6).h(6).flex_none().rounded(3)
+            .bg(enabled > 0 ? (t.ansi2 ?? t.accent ?? t.foreground) : t.dim))
+          .child(div().flex_none().truncate().child("Agent alerts"))
+          .child(div().flex_1().min_w(0).text_size(11).truncate()
+            .text_color(freshLast || enabled > 0 ? (t.muted ?? t.dim) : t.dim)
+            .child(badge)),
+      )
+      .child(
+        h_flex().flex_none().h(20).px(6).items_center().justify_center().rounded(5)
+          .text_size(11).text_color(t.dim)
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("Open Agent alerts settings")
+          // The ↗ button is the only affordance that opens the settings dialog.
+          .on_click((_e, cx) => { try { cx?.stop_propagation?.(); } catch {} this.openSettings(); })
+          .child("↗"),
+      );
   }
 
   renderSettings(t) {

@@ -63,6 +63,8 @@ export function formatElapsed(since, now) {
 function makeEvent(a, from, to, now) {
   return {
     key: agentKey(a),
+    pane: a.pane ?? null,
+    address: a.address ?? null,
     from,
     to,
     since: a.since ?? null,
@@ -114,24 +116,36 @@ export function diffTransitions(prev, list, opts = {}) {
 
 function eventLines(ev) {
   const lines = [];
-  lines.push(`Space: ${ev.agent.space_name || "?"} · Tab: ${ev.agent.tab_name || "?"}`);
-  if (ev.agent.title) lines.push(`Terminal: ${ev.agent.title}`);
-  if (ev.since) {
-    const el = formatElapsed(ev.since, ev.now);
-    if (el) lines.push(`Changed: ${el}`);
+  lines.push(`Space: ${ev.agent.space_name || "?"}`);
+  lines.push(`Tab: ${ev.agent.tab_name || "?"}`);
+  const title = String(ev.agent.title ?? "").trim();
+  if (title) {
+    // Herdr composes agent titles as "<state icon> <task> · <model> · <folder>".
+    // Each part gets its own line under a bare "Terminal" header; the leading
+    // state icon is dropped because the alert header already shows the status.
+    const stripIcon = (s) => s.replace(/^(?:[\p{Extended_Pictographic}\u2713\u2714]+[\ufe0f\u200d]*\s*)/u, "").trim();
+    const parts = title.split(/\s*·\s*/).map((p) => stripIcon(p.trim())).filter(Boolean);
+    if (parts.length > 0) {
+      lines.push("Terminal");
+      for (const p of parts) lines.push(`· ${p}`);
+    }
   }
   return lines;
 }
 
-/** Slack incoming-webhook payload (mrkdwn). */
+/**
+ * Slack incoming-webhook payload. Sent as Block Kit — one mrkdwn section per
+ * line so breaks render reliably in every client — with a plain {text}
+ * fallback for notifications and clients without block support.
+ */
 export function buildSlackPayload(ev) {
   const emoji = ev.to === "done" ? "✅" : "🔔";
   const name = ev.agent.app || "agent";
-  const text = [
-    `${emoji} *Herdr agent — ${statusLabel(ev.to)}* (${name})`,
-    ...eventLines(ev),
-  ].join("\n");
-  return { text };
+  const lines = [`${emoji} *Herdr agent — ${statusLabel(ev.to)}* (${name})`, ...eventLines(ev)];
+  return {
+    text: lines.join("\n"),
+    blocks: lines.map((t) => ({ type: "section", text: { type: "mrkdwn", text: t } })),
+  };
 }
 
 /** Discord webhook payload (embed). */
