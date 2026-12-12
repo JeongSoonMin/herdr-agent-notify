@@ -1,6 +1,6 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
-import { agents, checking, closeOverlay, notify, openOverlay, props, setShared, shared, theme } from "herdr";
+import { agents, appHome, checking, closeOverlay, notify, openOverlay, props, readTextFile, setShared, shared, theme, writeTextFile } from "herdr";
 import {
   detectType, maskUrl, diffTransitions, payloadFor, buildTestPayload, postJson, statusLabel, formatElapsed,
 } from "./logic.js";
@@ -11,14 +11,97 @@ const LAST_KEY = "***";
 const POLL_MS = 5000;
 const CATCHUP_MS = 15 * 60 * 1000;
 
+// Module scope is shared by every copy of this version (and dies on reload):
+// a live mirror lets any copy self-heal the channels key if the store loses it.
+let channelMirror = null;
+
+// L2 backup on disk: the shared store has been observed to drop these keys under
+// concurrent writes (reproduced live 2026-12-11), so keep a copy in
+// data/agent-notify/channels.json and restore from it whenever the store comes up
+// empty. Survives hot reloads and app restarts, unlike the module-scope mirror.
+let BACKUP_FILE = null;
+try { BACKUP_FILE = `${appHome()}/data/agent-notify/channels.json`; } catch { /* no backup path */ }
+let backupLast = null; // last content we wrote, used as the CAS "expected" value
+
+function saveBackup(channels) {
+  if (!BACKUP_FILE) return;
+  const text = JSON.stringify(channels, null, 1);
+  Promise.resolve()
+    .then(() => writeTextFile(BACKUP_FILE, text, backupLast))
+    .then(() => { backupLast = text; })
+    .catch(() => {
+      // CAS mismatch (file changed under us): resync from disk so the next save matches.
+      readTextFile(BACKUP_FILE)
+        .then((cur) => { backupLast = cur ?? null; })
+        .catch(() => {});
+    });
+}
+
+// Prefs get the same treatment — the store drops these keys too (reproduced live:
+// a PREF write was gone from reads 12ms later), so mirror + back them up as well.
+const PREFS_BACKUP_FILE = BACKUP_FILE ? BACKUP_FILE.replace(/channels\.json$/, "prefs.json") : null;
+let prefsMirror = null;
+let prefsLast = null;
+
+function savePrefsBackup(prefs) {
+  if (!PREFS_BACKUP_FILE) return;
+  const text = JSON.stringify(prefs, null, 1);
+  Promise.resolve()
+    .then(() => writeTextFile(PREFS_BACKUP_FILE, text, prefsLast))
+    .then(() => { prefsLast = text; })
+    .catch(() => {
+      readTextFile(PREFS_BACKUP_FILE)
+        .then((cur) => { prefsLast = cur ?? null; })
+        .catch(() => {});
+    });
+}
+
 function getChannels() {
   const v = shared(CHANNELS_KEY);
-  return Array.isArray(v) ? v.filter((c) => c && typeof c.url === "string") : [];
+  const ok = Array.isArray(v) ? v.filter((c) => c && typeof c.url === "string") : [];
+  if (ok.length > 0) {
+    channelMirror = ok;
+    return ok;
+  }
+  if (channelMirror && channelMirror.length > 0) {
+    // Serve the mirror without re-writing the store: the shared store has been
+    // observed dropping this key every ~5s, so heal-on-read would just churn.
+    // The disk backup (L2) covers restarts; module scope is shared by all copies.
+    return [...channelMirror];
+  }
+  return ok;
+}
+
+function saveChannels(list) {
+  channelMirror = list;
+  setShared(CHANNELS_KEY, list);
+  saveBackup(list); // L2: keep the disk copy in sync on every mutation
+}
+
+// The shared store has been observed mixing values across this mod's keys (a channels
+// array showed up under the prefs key, live 2026-12-12), so never trust a raw read:
+// keep only the three known boolean prefs.
+function sanitizePrefs(v) {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const out = {};
+  if (typeof v.blocked === "boolean") out.blocked = v.blocked;
+  if (typeof v.done === "boolean") out.done = v.done;
+  if (typeof v.toast === "boolean") out.toast = v.toast;
+  return out;
 }
 
 function getPrefs() {
-  const v = shared(PREFS_KEY);
-  return { blocked: true, done: true, toast: false, ...(v && typeof v === "object" ? v : {}) };
+  const clean = sanitizePrefs(shared(PREFS_KEY));
+  if (clean && Object.keys(clean).length > 0) {
+    prefsMirror = clean;
+    return { blocked: true, done: true, toast: false, ...clean };
+  }
+  // Store lost or corrupted the key: fall back to the module mirror so toggles stick.
+  const m = sanitizePrefs(prefsMirror);
+  if (m && Object.keys(m).length > 0) {
+    return { blocked: true, done: true, toast: false, ...m }; // no heal-write: avoid churn against a broken store
+  }
+  return { blocked: true, done: true, toast: false };
 }
 
 function newId() {
@@ -29,12 +112,52 @@ export default class AgentAlerts extends View {
   init(_props, cx) {
     this.p = props() ?? {};
     this.isOverlay = Boolean(this.p.overlay);
+    // L2: if the shared store lost our channels/prefs but the disk backups have them, restore.
+    if (!checking() && BACKUP_FILE) {
+      cx.spawn(async (scx) => {
+        let changed = false;
+        try {
+          const text = await readTextFile(BACKUP_FILE);
+          if (text) {
+            backupLast = text;
+            const parsed = JSON.parse(text);
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              const cur = shared(CHANNELS_KEY);
+              const curOk = Array.isArray(cur) ? cur.filter((c) => c && typeof c.url === "string") : [];
+              if (curOk.length === 0) { // store missing or corrupted
+                channelMirror = parsed;
+                setShared(CHANNELS_KEY, parsed);
+                changed = true;
+              }
+            }
+          }
+        } catch { /* best effort */ }
+        try {
+          const text = await readTextFile(PREFS_BACKUP_FILE);
+          if (text) {
+            prefsLast = text;
+            const clean = sanitizePrefs(JSON.parse(text));
+            if (clean && Object.keys(clean).length > 0) {
+              const cur = sanitizePrefs(shared(PREFS_KEY));
+              if (!cur || Object.keys(cur).length === 0) { // store missing or corrupted
+                prefsMirror = clean;
+                setShared(PREFS_KEY, clean);
+                changed = true;
+              }
+            }
+          }
+        } catch { /* best effort */ }
+        if (changed) { try { scx.notify(); } catch { /* view gone */ } }
+      });
+    }
     this.testState = {}; // channel id -> { ok, msg } (in-memory, dialog copy only)
+    this.showFull = {}; // channel id -> show the full URL instead of the masked one
+    this.copiedId = null; // channel id whose URL was just copied (transient label)
     this.addError = "";
     if (this.isOverlay) {
       this.urlInput = InputState.new({
         value: "",
-        placeholder: "https://hooks.slack.com/services/…  또는  https://discord.com/api/webhooks/…",
+        placeholder: "https://hooks.slack.com/services/…  or  https://discord.com/api/webhooks/…",
       });
       this.urlText = "";
       this.urlInput.on("change", (_e, cx) => {
@@ -98,7 +221,7 @@ export default class AgentAlerts extends View {
               }
             }
             if (failures.length > 0 && prefs.toast !== false) {
-              notify({ title: "알림 전송 실패", body: failures.join(", "), level: "error", timeout: 8000 });
+              notify({ title: "Alert send failed", body: failures.join(", "), level: "error", timeout: 8000 });
             }
           }
           cx.notify();
@@ -122,43 +245,43 @@ export default class AgentAlerts extends View {
     if (!url) return;
     const type = detectType(url);
     if (!type) {
-      this.addError = "https:// 의 Slack 또는 Discord 웹훅 URL이 아닙니다.";
+      this.addError = "Not a valid https Slack or Discord webhook URL.";
       return;
     }
     const channels = getChannels();
     if (channels.some((c) => c.url === url)) {
-      this.addError = "이미 등록된 URL입니다.";
+      this.addError = "This URL is already registered.";
       return;
     }
     channels.push({ id: newId(), type, url, enabled: true });
-    setShared(CHANNELS_KEY, channels);
+    saveChannels(channels);
     this.urlInput?.set_value("");
     this.urlText = "";
     this.addError = "";
   }
 
   removeChannel(id) {
-    setShared(CHANNELS_KEY, getChannels().filter((c) => c.id !== id));
+    saveChannels(getChannels().filter((c) => c.id !== id));
     delete this.testState[id];
   }
 
   toggleChannel(id) {
     const channels = getChannels().map((c) => (c.id === id ? { ...c, enabled: c.enabled === false } : c));
-    setShared(CHANNELS_KEY, channels);
+    saveChannels(channels);
   }
 
   // Runs inside cx.spawn so the AsyncContext stays valid across the fetch.
   async testChannel(id, acx) {
     const ch = getChannels().find((c) => c.id === id);
     if (!ch) return;
-    this.testState[id] = { ok: null, msg: "전송 중…" };
+    this.testState[id] = { ok: null, msg: "Sending…" };
     try {
       const res = await postJson(fetch, ch.url, buildTestPayload(ch.type));
       this.testState[id] = res.ok
-        ? { ok: true, msg: `성공 (HTTP ${res.status})` }
-        : { ok: false, msg: `실패 (HTTP ${res.status})${res.text ? ` — ${res.text.slice(0, 60)}` : ""}` };
+        ? { ok: true, msg: `OK (HTTP ${res.status})` }
+        : { ok: false, msg: `Failed (HTTP ${res.status})${res.text ? ` — ${res.text.slice(0, 60)}` : ""}` };
     } catch (e) {
-      this.testState[id] = { ok: false, msg: `실패: ${String(e?.message ?? e).slice(0, 60)}` };
+      this.testState[id] = { ok: false, msg: `Failed: ${String(e?.message ?? e).slice(0, 60)}` };
     }
     try { acx.notify(); } catch { /* view gone */ }
   }
@@ -168,8 +291,32 @@ export default class AgentAlerts extends View {
     cx.spawn(async (acx) => { await this.testChannel(id, acx); });
   }
 
-  setPref(key, value) {
-    setShared(PREFS_KEY, { ...getPrefs(), [key]: value });
+  toggleShowFull(id) {
+    this.showFull = this.showFull ?? {};
+    this.showFull[id] = !this.showFull[id];
+  }
+
+  copyUrl(id, url, cx) {
+    try { cx.write_to_clipboard(url); } catch { /* clipboard unavailable */ }
+    this.copiedId = id;
+    if (!cx) return;
+    try { cx.notify(); } catch { /* view gone */ }
+    // The click's sync cx only lives for this frame; the timer task owns its own.
+    cx.spawn(async (acx) => {
+      await acx.sleep(1600);
+      if (this.copiedId === id) {
+        this.copiedId = null;
+        try { acx.notify(); } catch { /* view gone */ }
+      }
+    });
+  }
+
+  setPref(key, value, cx) {
+    const next = { ...getPrefs(), [key]: value };
+    prefsMirror = next;
+    setShared(PREFS_KEY, next);
+    savePrefsBackup(next); // L2: disk copy survives store loss and restarts
+    if (cx) { try { cx.notify(); } catch { /* view gone */ } }
   }
 
   // ------------------------------------------------------------------ view
@@ -208,7 +355,7 @@ export default class AgentAlerts extends View {
           .bg(on ? t.accent : t.raised)
           .text_color(on ? t.solid_foreground : t.dim)
           .text_size(10.5)
-          .child(on ? "켜짐" : "꺼짐"),
+          .child(on ? "On" : "Off"),
       );
   }
 
@@ -217,8 +364,8 @@ export default class AgentAlerts extends View {
     const enabled = channels.filter((c) => c.enabled !== false).length;
     const last = shared(LAST_KEY);
     const sub = enabled > 0
-      ? `채널 ${enabled}개 · 감시 중`
-      : "채널 없음 — 눌러서 등록";
+      ? `${enabled} channel${enabled === 1 ? "" : "s"} · watching`
+      : "No channels — click to add";
     return h_flex()
       .id("agent-notify-chip")
       .size_full()
@@ -228,10 +375,10 @@ export default class AgentAlerts extends View {
       .cursor_pointer()
       .hover((s) => s.opacity(0.85))
       .on_click(() => this.openSettings())
-      .tooltip("에이전트 알림: 응답 필요/완료 시 Slack·Disc로 전송")
-      .child(div().text_size(12).child("🔔"))
+      .tooltip("Agent alerts: Slack/Discord webhook when an agent needs a response or finishes")
+      .child(div().text_size(9).text_color(enabled > 0 ? t.accent : t.dim).child("●"))
       .child(v_flex().flex_1().min_w(0)
-        .child(div().text_size(11.5).font_medium().child("에이전트 알림"))
+        .child(div().text_size(11.5).font_medium().child("Agent alerts"))
         .child(div().text_size(10).text_color(t.dim).truncate().child(sub)))
       .when(Boolean(last?.label), (el) => el.child(
         div().text_size(9.5).text_color(t.dim)
@@ -248,6 +395,17 @@ export default class AgentAlerts extends View {
 
     const channelRow = (ch) => {
       const ts = this.testState[ch.id];
+      const full = Boolean(this.showFull[ch.id]);
+      // Click the URL to swap between the masked form and the full URL (wraps).
+      const urlLabel = full
+        ? div().flex_1().min_w(0).text_size(10.5).text_color(t.dim)
+            .cursor_pointer().tooltip("Click to hide the full URL")
+            .on_click((_e, cx) => { self.toggleShowFull(ch.id); try { cx.notify(); } catch {} })
+            .child(ch.url)
+        : div().flex_1().min_w(0).text_size(11).text_color(t.dim).truncate()
+            .cursor_pointer().tooltip("Click to show the full URL")
+            .on_click((_e, cx) => { self.toggleShowFull(ch.id); try { cx.notify(); } catch {} })
+            .child(maskUrl(ch.url));
       return v_flex()
         .gap(2)
         .py(6)
@@ -259,10 +417,11 @@ export default class AgentAlerts extends View {
             .text_color(ch.type === "slack" ? t.solid_foreground : t.foreground)
             .text_size(10).font_medium()
             .child(ch.type === "slack" ? "Slack" : "Discord"))
-          .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim).truncate().child(maskUrl(ch.url)))
-          .child(this.button(t, `aa-toggle-${ch.id}`, ch.enabled === false ? "꺼짐" : "켜짐", ch.enabled !== false, () => self.toggleChannel(ch.id), true))
-          .child(this.button(t, `aa-test-${ch.id}`, "테스트", false, (_e, cx) => self.startTest(ch.id, cx), true))
-          .child(this.button(t, `aa-del-${ch.id}`, "삭제", false, () => self.removeChannel(ch.id), true)))
+          .child(urlLabel)
+          .child(this.button(t, `aa-toggle-${ch.id}`, ch.enabled === false ? "Off" : "On", ch.enabled !== false, (_e, cx) => { self.toggleChannel(ch.id); try { cx.notify(); } catch {} }, true))
+          .child(this.button(t, `aa-test-${ch.id}`, "Test", false, (_e, cx) => self.startTest(ch.id, cx), true))
+          .child(this.button(t, `aa-copy-${ch.id}`, this.copiedId === ch.id ? "Copied" : "Copy", false, (_e, cx) => self.copyUrl(ch.id, ch.url, cx), true))
+          .child(this.button(t, `aa-del-${ch.id}`, "Delete", false, (_e, cx) => { self.removeChannel(ch.id); try { cx.notify(); } catch {} }, true)))
         .when(Boolean(ts?.msg), (el) => el.child(
           div().text_size(10).text_color(ts.ok === true ? t.done : ts.ok === false ? t.blocked : t.dim)
             .child(ts.msg),
@@ -285,26 +444,26 @@ export default class AgentAlerts extends View {
       .text_color(t.foreground)
       // header
       .child(h_flex().items_center()
-        .child(div().flex_1().text_size(14.5).font_semibold().child("에이전트 알림"))
-        .child(this.button(t, "aa-close", "닫기", false, () => { if (p.overlay) closeOverlay(p.overlay); }, true)))
+        .child(div().flex_1().text_size(14.5).font_semibold().child("Agent alerts"))
+        .child(this.button(t, "aa-close", "Close", false, () => { if (p.overlay) closeOverlay(p.overlay); }, true)))
       .child(div().pt(4).pb(8).text_size(10.5).text_color(t.dim)
-        .child("에이전트가 응답이 필요하거나 작업을 마치면 지정한 채널로 보냅니다. Herdr 앱이 실행 중인 동안 감시합니다."))
+        .child("Sends to your channels when an agent needs a response or finishes a task. Watches while the Herdr app is running."))
       // prefs
-      .child(div().pb(4).text_size(11.5).font_medium().text_color(t.dim).child("알림 설정"))
-      .child(this.toggleRow(t, "응답 필요(blocked) 시 알림", prefs.blocked !== false, () => this.setPref("blocked", prefs.blocked === false)))
-      .child(this.toggleRow(t, "작업 완료(done) 시 알림", prefs.done !== false, () => this.setPref("done", prefs.done === false)))
-      .child(this.toggleRow(t, "전송 실패 시 앱 토스트도 표시", prefs.toast === true, () => this.setPref("toast", prefs.toast !== true)))
+      .child(div().pb(4).text_size(11.5).font_medium().text_color(t.dim).child("Notifications"))
+      .child(this.toggleRow(t, "Alert on blocked (needs response)", prefs.blocked !== false, (_e, cx) => this.setPref("blocked", prefs.blocked === false, cx)))
+      .child(this.toggleRow(t, "Alert on done (task complete)", prefs.done !== false, (_e, cx) => this.setPref("done", prefs.done === false, cx)))
+      .child(this.toggleRow(t, "Also show an app toast on send failure", prefs.toast === true, (_e, cx) => this.setPref("toast", prefs.toast !== true, cx)))
       // channels
       .child(div().pt(10).pb(4).text_size(11.5).font_medium().text_color(t.dim)
-        .child(`등록된 채널 (${channels.length})`))
+        .child(`Channels (${channels.length})`))
       .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar()
         .when(channels.length === 0, (el) => el.child(
           div().py(8).text_size(11.5).text_color(t.dim)
-            .child("아직 채널이 없습니다. 아래에 웹훅 URL을 붙여넣어 등록하세요."),
+            .child("No channels yet. Paste a webhook URL below to add one."),
         ))
         .children(channels.map(channelRow)))
       // add form
-      .child(div().pt(10).pb(4).text_size(11.5).font_medium().text_color(t.dim).child("채널 추가"))
+      .child(div().pt(10).pb(4).text_size(11.5).font_medium().text_color(t.dim).child("Add channel"))
       .child(Input.new(this.urlInput)
         .h(34).px(10).rounded(9).border_1()
         .border_color(this.addError ? t.blocked : t.input)
@@ -312,9 +471,9 @@ export default class AgentAlerts extends View {
         .text_size(12))
       .child(div().pt(5).text_size(10.5)
         .text_color(this.addError ? t.blocked : t.dim)
-        .child(this.addError || (detected ? `감지됨: ${detected === "slack" ? "Slack" : "Discord"} 웹훅` : "URL의 호스트로 Slack/Discord 여부를 자동 감지합니다.")))
+        .child(this.addError || (detected ? `Detected: ${detected === "slack" ? "Slack" : "Discord"} webhook` : "Slack/Discord is auto-detected from the URL host.")))
       .child(h_flex().pt(10).justify_end()
-        .child(this.button(t, "aa-add", "추가", true, () => this.addChannel())));
+        .child(this.button(t, "aa-add", "Add", true, () => this.addChannel())));
   }
 
   render() {

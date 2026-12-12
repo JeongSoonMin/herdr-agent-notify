@@ -2,10 +2,10 @@
 // unit-tested under plain Node. Side-effecting code lives in main.js.
 
 export const STATUS_LABEL = {
-  blocked: "응답 필요",
-  done: "작업 완료",
-  working: "작업 중",
-  idle: "대기",
+  blocked: "Needs response",
+  done: "Task done",
+  working: "Working",
+  idle: "Idle",
 };
 
 export function statusLabel(status) {
@@ -52,12 +52,12 @@ export function agentKey(a) {
 export function formatElapsed(since, now) {
   if (!since || !now) return "";
   const s = Math.max(0, Math.round((now - since) / 1000));
-  if (s < 60) return "방금";
+  if (s < 60) return "just now";
   const m = Math.round(s / 60);
-  if (m < 60) return `${m}분 전`;
+  if (m < 60) return `${m}m ago`;
   const h = Math.round(m / 60);
-  if (h < 24) return `${h}시간 전`;
-  return `${Math.round(h / 24)}일 전`;
+  if (h < 24) return `${h}h ago`;
+  return `${Math.round(h / 24)}d ago`;
 }
 
 function makeEvent(a, from, to, now) {
@@ -114,11 +114,11 @@ export function diffTransitions(prev, list, opts = {}) {
 
 function eventLines(ev) {
   const lines = [];
-  lines.push(`스페이스: ${ev.agent.space_name || "?"} · 탭: ${ev.agent.tab_name || "?"}`);
-  if (ev.agent.title) lines.push(`터미널: ${ev.agent.title}`);
+  lines.push(`Space: ${ev.agent.space_name || "?"} · Tab: ${ev.agent.tab_name || "?"}`);
+  if (ev.agent.title) lines.push(`Terminal: ${ev.agent.title}`);
   if (ev.since) {
     const el = formatElapsed(ev.since, ev.now);
-    if (el) lines.push(`상태 변경: ${el}`);
+    if (el) lines.push(`Changed: ${el}`);
   }
   return lines;
 }
@@ -128,7 +128,7 @@ export function buildSlackPayload(ev) {
   const emoji = ev.to === "done" ? "✅" : "🔔";
   const name = ev.agent.app || "agent";
   const text = [
-    `${emoji} *Herdr 에이전트 — ${statusLabel(ev.to)}* (${name})`,
+    `${emoji} *Herdr agent — ${statusLabel(ev.to)}* (${name})`,
     ...eventLines(ev),
   ].join("\n");
   return { text };
@@ -141,25 +141,25 @@ export function buildDiscordPayload(ev) {
   const color = ev.to === "done" ? 0x57f287 : 0xfeb039;
   return {
     embeds: [{
-      title: `${emoji} Herdr 에이전트 — ${statusLabel(ev.to)} (${name})`,
+      title: `${emoji} Herdr agent — ${statusLabel(ev.to)} (${name})`,
       description: eventLines(ev).join("\n"),
       color,
     }],
   };
 }
 
-/** Test-message payloads for the "테스트" button. */
+/** Test-message payloads for the "Test" button. */
 export function buildTestPayload(type) {
   if (type === "discord") {
     return {
       embeds: [{
-        title: "✅ Herdr 에이전트 알림 테스트",
-        description: "채널 연결이 확인되었습니다.",
+        title: "✅ Herdr Agent Alert — test",
+        description: "Channel connection confirmed.",
         color: 0x57f287,
       }],
     };
   }
-  return { text: "✅ *Herdr 에이전트 알림 테스트* — 채널 연결이 확인되었습니다." };
+  return { text: "✅ *Herdr Agent Alert — test* — Channel connection confirmed." };
 }
 
 export function payloadFor(type, ev) {

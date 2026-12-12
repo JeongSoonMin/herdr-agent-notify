@@ -2,10 +2,10 @@
   "place": "none",
   "palette": [
     {
-      "title": "에이전트 알림 설정",
+      "title": "Agent alerts settings",
       "command": "mod.open",
       "args": { "name": "agent-notify" },
-      "words": "slack discord 알림 notify agent alerts 웹훅 webhook 채널"
+      "words": "slack discord 알림 notify agent alerts 웹훅 webhook 채널 channel notifications blocked done"
     }
   ]
 }
