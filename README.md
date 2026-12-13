@@ -1,6 +1,6 @@
 # herdr-agent-notify
 
-Slack / Discord webhook alerts for [Herdr](https://herdr.dev) agents: get pinged the moment an agent **needs your answer** (`blocked`) or **finishes its task** (`done`) — straight from a sidebar chip you configure with pasted webhook URLs.
+Slack / Discord / Telegram alerts for [Herdr](https://herdr.dev) agents: get pinged the moment an agent **needs your answer** (`blocked`) or **finishes its task** (`done`) — straight from a sidebar chip you configure with pasted webhook URLs.
 
 ![Agent Alerts settings](preview.png)
 
@@ -33,8 +33,8 @@ Ask your agent inside Herdr:
 
 - **Transition detection, not state spam.** Polls the app's agent list every 5 s and only fires on real transitions: `working → blocked` (needs response) and `→ done` (task complete). The same state never re-alerts; `done → idle` (you looked at it) stays silent.
 - **Catch-up window.** Changes that happened within the last 15 minutes are announced when the watcher starts — e.g. after an app restart you still learn what you missed.
-- **Channel registration by paste.** Open the dialog from the sidebar chip or the command palette, paste a webhook URL: Slack (`hooks.slack.com/services/…`) and Discord (`discord.com/api/webhooks/…`) are auto-detected from the host. URLs are masked in the UI (host + token tail; click to reveal the full URL), and each channel row has enable/disable, **Test** (inline result), **Copy** and **Delete** buttons.
-- **Platform-native payloads.** Slack gets mrkdwn text; Discord gets a color-coded embed (orange = blocked, green = done) with agent name, app/program, status and elapsed time.
+- **Channel registration by paste.** Open the dialog from the sidebar chip or the command palette, paste a webhook URL: Slack (`hooks.slack.com/services/…`), Discord (`discord.com/api/webhooks/…`) and Telegram (`api.telegram.org/bot…/sendMessage`, plus its Chat ID — the form asks for it) are auto-detected from the host. URLs are masked in the UI (host + token tail; click to reveal the full URL), and each channel row has enable/disable, **Test** (inline result), **Copy** and **Delete** buttons.
+- **Platform-native payloads.** Slack gets mrkdwn text; Discord gets a color-coded embed (orange = blocked, green = done); Telegram gets an HTML-formatted bot message — each carrying the agent's app, space/tab and terminal title.
 - **Persistent settings.** Channels, toggles and the last-alert label live in Herdr shared state (`agent-notify.channels`, `agent-notify.prefs`, `agent-notify.last`) — they survive restarts, and a module mirror plus a disk backup under `data/agent-notify/` restore them automatically if Herdr's shared store ever drops the keys (observed under concurrent writes).
 - **Failure toast (optional).** If a webhook send fails, an app-level toast lists the failures; disable it in settings.
 
@@ -51,7 +51,7 @@ Ask your agent inside Herdr:
 - The watcher runs **inside the Herdr app process** — alerts only fire while Herdr is running.
 - Statuses come from the app's agent list (`agents()`): terminals report via OSC 7501 or are tracked as app agents; plain shells without a status never alert.
 - Webhook URLs are stored in plaintext in `~/.config/herdr-app/shared.json` (Herdr's shared state) and backed up to `~/.config/herdr-app/data/agent-notify/channels.json` — treat them like any other token. The UI masks them, but anyone with file access can read them.
-- Only Slack and Discord incoming webhooks are supported (no generic SNS APIs). Adding another provider = one `detectType` branch + one payload builder in `logic.js`.
+- Slack, Discord and Telegram are supported out of the box. Another provider (ntfy, Bark, MS Teams…) = one `detectType` branch + one payload builder (+ extra per-channel fields if the service needs them) in `logic.js`.
 
 ## Development
 

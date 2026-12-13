@@ -5,11 +5,12 @@ import {
   detectType, maskUrl, diffTransitions, payloadFor, buildTestPayload, postJson, statusLabel, formatElapsed,
 } from "./logic.js";
 
-const CHANNELS_KEY = "***";
-const PREFS_KEY = "***";
-const LAST_KEY = "***";
+const CHANNELS_KEY = "agent-notify.channels";
+const PREFS_KEY = "agent-notify.prefs";
+const LAST_KEY = "agent-notifylast";
 const POLL_MS = 5000;
 const CATCHUP_MS = 15 * 60 * 1000;
+const TYPE_LABEL = { slack: "Slack", discord: "Discord", telegram: "Telegram" };
 
 // Module scope is shared by every copy of this version (and dies on reload):
 // a live mirror lets any copy self-heal the channels key if the store loses it.
@@ -151,13 +152,14 @@ export default class AgentAlerts extends View {
       });
     }
     this.testState = {}; // channel id -> { ok, msg } (in-memory, dialog copy only)
+    this.chatInputs = {}; // telegram channel id -> InputState for the inline chat-id edit
     this.showFull = {}; // channel id -> show the full URL instead of the masked one
     this.copiedId = null; // channel id whose URL was just copied (transient label)
     this.addError = "";
     if (this.isOverlay) {
       this.urlInput = InputState.new({
         value: "",
-        placeholder: "https://hooks.slack.com/services/…  or  https://discord.com/api/webhooks/…",
+        placeholder: "https://hooks.slack.com/services/…  ·  https://discord.com/api/webhooks/…  ·  https://api.telegram.org/bot…/sendMessage",
       });
       this.urlText = "";
       this.urlInput.on("change", (_e, cx) => {
@@ -166,6 +168,17 @@ export default class AgentAlerts extends View {
         cx.notify();
       });
       this.urlInput.on("submit", () => this.addChannel());
+      // Telegram channels need a chat id next to the bot URL — second field in the add form.
+      this.chatIdInput = InputState.new({
+        value: "",
+        placeholder: "Chat ID — e.g. 123456789 or -1001234567890",
+      });
+      this.chatIdText = "";
+      this.chatIdInput.on("change", (_e, cx) => {
+        this.chatIdText = this.chatIdInput.value();
+        this.addError = "";
+        cx.notify();
+      });
       this.handle = cx.focus_handle();
       if (!checking()) {
         this.urlInput.focus();
@@ -183,6 +196,12 @@ export default class AgentAlerts extends View {
       this.urlInput.release();
       this.urlInput = null;
     }
+    if (this.chatIdInput) {
+      this.chatIdInput.release();
+      this.chatIdInput = null;
+    }
+    for (const inp of Object.values(this.chatInputs ?? {})) { try { inp?.release?.(); } catch {} }
+    this.chatInputs = {};
   }
 
   // ---------------------------------------------------------------- watcher
@@ -223,9 +242,16 @@ export default class AgentAlerts extends View {
             const failures = [];
             for (const ev of events) {
               for (const ch of channels) {
+                if (ch.type === "telegram" && !String(ch.chatId ?? "").trim()) {
+                  // Fail clearly instead of an opaque HTTP 400 from the Bot API.
+                  failures.push("telegram: missing chat id");
+                  continue;
+                }
                 try {
-                  const res = await postJson(fetch, ch.url, payloadFor(ch.type, ev));
-                  if (!res.ok) failures.push(`${ch.type} HTTP ${res.status}`);
+                  const res = await postJson(fetch, ch.url, payloadFor(ch.type, ev, ch.chatId));
+                  if (!res.ok) {
+                    failures.push(`${ch.type} HTTP ${res.status}${res.text ? ` — ${res.text.slice(0, 48)}` : ""}`);
+                  }
                 } catch (e) {
                   failures.push(`${ch.type} ${String(e?.message ?? e).slice(0, 60)}`);
                 }
@@ -256,24 +282,46 @@ export default class AgentAlerts extends View {
     if (!url) return;
     const type = detectType(url);
     if (!type) {
-      this.addError = "Not a valid https Slack or Discord webhook URL.";
+      this.addError = "Not a valid https Slack, Discord or Telegram webhook URL.";
       return;
+    }
+    let chatId = "";
+    if (type === "telegram") {
+      // The bot URL alone can't address a chat — the id is part of the record.
+      chatId = (this.chatIdText ?? "").trim();
+      if (!chatId) {
+        this.addError = "Telegram also needs a Chat ID (open your chat with the bot, then ask @userinfobot for its id).";
+        return;
+      }
     }
     const channels = getChannels();
     if (channels.some((c) => c.url === url)) {
       this.addError = "This URL is already registered.";
       return;
     }
-    channels.push({ id: newId(), type, url, enabled: true });
+    const rec = { id: newId(), type, url, enabled: true };
+    if (type === "telegram") rec.chatId = chatId;
+    channels.push(rec);
     saveChannels(channels);
     this.urlInput?.set_value("");
     this.urlText = "";
+    this.chatIdInput?.set_value("");
+    this.chatIdText = "";
     this.addError = "";
   }
 
   removeChannel(id) {
     saveChannels(getChannels().filter((c) => c.id !== id));
     delete this.testState[id];
+    try { this.chatInputs?.[id]?.release(); } catch {} // telegram chat-id input, if any
+    delete this.chatInputs?.[id];
+  }
+
+  /** Commit an inline Telegram chat-id edit (Enter in the row's small input). */
+  setChatId(id) {
+    const val = String(this.chatInputs?.[id]?.value?.() ?? "").trim();
+    const channels = getChannels().map((c) => (c.id === id ? { ...c, chatId: val } : c));
+    saveChannels(channels); // setShared re-renders everything — no cx needed
   }
 
   toggleChannel(id) {
@@ -287,7 +335,7 @@ export default class AgentAlerts extends View {
     if (!ch) return;
     this.testState[id] = { ok: null, msg: "Sending…" };
     try {
-      const res = await postJson(fetch, ch.url, buildTestPayload(ch.type));
+      const res = await postJson(fetch, ch.url, buildTestPayload(ch.type, ch.chatId));
       this.testState[id] = res.ok
         ? { ok: true, msg: `OK (HTTP ${res.status})` }
         : { ok: false, msg: `Failed (HTTP ${res.status})${res.text ? ` — ${res.text.slice(0, 60)}` : ""}` };
@@ -383,7 +431,7 @@ export default class AgentAlerts extends View {
     const badge = freshLast
       ? `${last.label} · ${formatElapsed(last.ts, Date.now())}`
       : enabled > 0 ? "watching" : "off";
-    const tipParts = ["Agent alerts — Slack/Discord webhook when an agent needs a response or finishes"];
+    const tipParts = ["Agent alerts — Slack/Discord/Telegram webhook when an agent needs a response or finishes"];
     tipParts.push(enabled > 0 ? `${enabled} channel${enabled === 1 ? "" : "s"} watching` : "No channels yet");
     if (last?.label) tipParts.push(`Last: ${last.label} · ${formatElapsed(last.ts, Date.now())}`);
     return h_flex()
@@ -470,12 +518,28 @@ export default class AgentAlerts extends View {
             .bg(ch.type === "slack" ? t.accent : t.raised)
             .text_color(ch.type === "slack" ? t.solid_foreground : t.foreground)
             .text_size(10).font_medium()
-            .child(ch.type === "slack" ? "Slack" : "Discord"))
+            .child(TYPE_LABEL[ch.type] ?? ch.type))
           .child(urlLabel)
           .child(this.button(t, `aa-toggle-${ch.id}`, ch.enabled === false ? "Off" : "On", ch.enabled !== false, (_e, cx) => { self.toggleChannel(ch.id); try { cx.notify(); } catch {} }, true))
           .child(this.button(t, `aa-test-${ch.id}`, "Test", false, (_e, cx) => self.startTest(ch.id, cx), true))
           .child(this.button(t, `aa-copy-${ch.id}`, this.copiedId === ch.id ? "Copied" : "Copy", false, (_e, cx) => self.copyUrl(ch.id, ch.url, cx), true))
           .child(this.button(t, `aa-del-${ch.id}`, "Delete", false, (_e, cx) => { self.removeChannel(ch.id); try { cx.notify(); } catch {} }, true)))
+        // Telegram rows carry a chat id: editable inline (Enter commits), red border when missing.
+        .when(ch.type === "telegram", (el) => {
+          self.chatInputs = self.chatInputs ?? {};
+          if (!self.chatInputs[ch.id]) {
+            const inp = InputState.new({ value: String(ch.chatId ?? ""), placeholder: "Chat ID — Enter to save" });
+            inp.on("submit", () => self.setChatId(ch.id));
+            self.chatInputs[ch.id] = inp;
+          }
+          return el.child(h_flex().gap(6).items_center()
+            .child(div().text_size(10).text_color(t.dim).child("Chat ID"))
+            .child(Input.new(self.chatInputs[ch.id])
+              .h(26).flex_1().px(8).rounded(7).border_1()
+              .border_color(String(ch.chatId ?? "").trim() ? t.input : t.blocked)
+              .bg(t.background)
+              .text_size(11)));
+        })
         .when(Boolean(ts?.msg), (el) => el.child(
           div().text_size(10).text_color(ts.ok === true ? t.done : ts.ok === false ? t.blocked : t.dim)
             .child(ts.msg),
@@ -523,9 +587,21 @@ export default class AgentAlerts extends View {
         .border_color(this.addError ? t.blocked : t.input)
         .bg(t.background)
         .text_size(12))
+      // Telegram needs a second field: which chat the bot should message.
+      .when(detected === "telegram", (el) => el.child(
+        div().pt(6).child(Input.new(this.chatIdInput)
+          .h(30).px(9).rounded(8).border_1()
+          .border_color(t.input)
+          .bg(t.background)
+          .text_size(12)),
+      ))
       .child(div().pt(5).text_size(10.5)
         .text_color(this.addError ? t.blocked : t.dim)
-        .child(this.addError || (detected ? `Detected: ${detected === "slack" ? "Slack" : "Discord"} webhook` : "Slack/Discord is auto-detected from the URL host.")))
+        .child(this.addError || (detected === "telegram"
+          ? "Detected: Telegram webhook — the chat id below is required (ask @userinfobot in your bot chat for it)."
+          : detected
+            ? `Detected: ${TYPE_LABEL[detected] ?? detected} webhook`
+            : "Slack, Discord and Telegram are auto-detected from the URL host.")))
       .child(h_flex().pt(10).justify_end()
         .child(this.button(t, "aa-add", "Add", true, () => this.addChannel())));
   }

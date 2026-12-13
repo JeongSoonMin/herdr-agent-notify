@@ -12,7 +12,7 @@ export function statusLabel(status) {
   return STATUS_LABEL[status] ?? status ?? "?";
 }
 
-/** Slack vs Discord webhook detection from the URL. Returns "slack" | "discord" | null. */
+/** Channel detection from a webhook URL: "slack" | "discord" | "telegram" | null. */
 export function detectType(url) {
   if (typeof url !== "string") return null;
   let u;
@@ -26,6 +26,9 @@ export function detectType(url) {
   if (host === "hooks.slack.com") return "slack";
   if ((host === "discord.com" || host === "discordapp.com" || host === "ptb.discord.com")
     && u.pathname.startsWith("/api/webhooks/")) return "discord";
+  // Telegram: the bot token lives in the path (/bot<token>/sendMessage), so a plain
+  // host match suffices — a malformed path just fails loudly at send time.
+  if (host === "api.telegram.org") return "telegram";
   return null;
 }
 
@@ -34,6 +37,12 @@ export function maskUrl(url) {
   if (typeof url !== "string") return "";
   try {
     const u = new URL(url.trim());
+    // Telegram hides its bot token in a path segment — never surface it; show the
+    // host plus only the last few chars of the token.
+    if (u.hostname.toLowerCase() === "api.telegram.org") {
+      const m = u.pathname.match(/^\/bot([^/]+)/);
+      return m ? `${u.host}/bot…${m[1].slice(-4)}` : u.host;
+    }
     const segs = u.pathname.split("/").filter(Boolean);
     const tail = segs.length > 0 ? segs[segs.length - 1] : "";
     const shown = tail.length > 6 ? `…${tail.slice(-6)}` : (tail ? `…${tail}` : "");
@@ -162,8 +171,29 @@ export function buildDiscordPayload(ev) {
   };
 }
 
+const TG_TEXT_MAX = 4096; // Bot API hard cap per message.
+
+function escapeHtml(s) {
+  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/**
+ * Telegram Bot API sendMessage payload. HTML parse mode (only &, < and > need
+ * escaping), capped at the 4096-character message limit. `chatId` passes through
+ * as a string — Telegram accepts ids or @channel usernames, and strings avoid
+ * int-precision loss on huge group ids.
+ */
+export function buildTelegramPayload(ev, chatId) {
+  const emoji = ev.to === "done" ? "✅" : "🔔";
+  const name = ev.agent.app || "agent";
+  const head = `${emoji} <b>Herdr agent — ${escapeHtml(statusLabel(ev.to))}</b> (${escapeHtml(name)})`;
+  let text = [head, ...eventLines(ev).map(escapeHtml)].join("\n");
+  if (text.length > TG_TEXT_MAX) text = `${text.slice(0, TG_TEXT_MAX - 1)}…`;
+  return { chat_id: String(chatId ?? "").trim(), parse_mode: "HTML", text };
+}
+
 /** Test-message payloads for the "Test" button. */
-export function buildTestPayload(type) {
+export function buildTestPayload(type, chatId) {
   if (type === "discord") {
     return {
       embeds: [{
@@ -173,11 +203,19 @@ export function buildTestPayload(type) {
       }],
     };
   }
+  if (type === "telegram") {
+    return {
+      chat_id: String(chatId ?? "").trim(),
+      text: "✅ Herdr Agent Alert — test — Channel connection confirmed.",
+    };
+  }
   return { text: "✅ *Herdr Agent Alert — test* — Channel connection confirmed." };
 }
 
-export function payloadFor(type, ev) {
-  return type === "discord" ? buildDiscordPayload(ev) : buildSlackPayload(ev);
+export function payloadFor(type, ev, chatId) {
+  if (type === "discord") return buildDiscordPayload(ev);
+  if (type === "telegram") return buildTelegramPayload(ev, chatId);
+  return buildSlackPayload(ev);
 }
 
 /** POST JSON via an injected fetch implementation (so tests can use Node's). */
