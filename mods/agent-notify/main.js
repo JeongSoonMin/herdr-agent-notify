@@ -203,7 +203,12 @@ export default class AgentAlerts extends View {
             done: prefs.done,
           });
           prev = next;
-          if (events.length === 0) continue;
+          if (events.length === 0) {
+            // Repaint even without events so elapsed labels age and an expired
+            // alert flips back to "watching" on its own within one poll.
+            cx.notify();
+            continue;
+          }
 
           const last = events[events.length - 1];
           setShared(LAST_KEY, {
@@ -373,7 +378,7 @@ export default class AgentAlerts extends View {
     // badge on the left, ghost icon button on the right. The freshest event wins
     // the badge; everything else lives in the tooltip.
     const freshLast = Boolean(last?.label) && Date.now() - (last.ts ?? 0) < CATCHUP_MS;
-    // Fresh alerts carrying a pane/address make the row click-to-focusable.
+    // Only a fresh alert carrying pane/address makes the row actionable.
     const actionable = freshLast && Boolean(last.pane || last.address);
     const badge = freshLast
       ? `${last.label} · ${formatElapsed(last.ts, Date.now())}`
@@ -393,17 +398,23 @@ export default class AgentAlerts extends View {
       .text_size(11.5)
       .font_medium()
       .text_color(t.dim)
+      // No hover wash by design; the pointer cursor appears only while the row is
+      // actionable, so the waiting state looks and acts inert.
       .when(actionable, (el) => el.cursor_pointer())
-      .hover((s) => s.bg(t.hover))
-      // Row click jumps to the alerted terminal while an alert is fresh; in the
-      // waiting state (watching/off or a stale entry) it deliberately does nothing.
-      .on_click(() => {
+      // Row click jumps to the alerted terminal AND dismisses it: clearing
+      // agent-notify.last returns the badge to "watching"/"off", so the row is no
+      // longer clickable until the next real alert (setShared re-renders all).
+      // In the waiting state the click deliberately does nothing.
+      .on_click((_e, cx) => {
         const l = shared(LAST_KEY);
         if (!l?.label || !l.ts || Date.now() - l.ts >= CATCHUP_MS) return;
         try {
           if (l.pane) run("pane.focus", { pane: l.pane });
           else if (l.address) run("pane.focus", { terminal: l.address });
         } catch {}
+        // Clear + explicit repaint: the badge flips back to watching immediately.
+        try { setShared(LAST_KEY, null); } catch {}
+        try { cx?.notify(); } catch {}
       })
       .tooltip(tipParts.join(" · "))
       .child(
@@ -418,8 +429,10 @@ export default class AgentAlerts extends View {
       .child(
         h_flex().flex_none().h(20).px(6).items_center().justify_center().rounded(5)
           .text_size(11).text_color(t.dim)
+          // Ghost buttons keep a subtle hover wash (same as LLMon header actions);
+          // the row itself intentionally has none.
+          .hover((s) => s.bg(t.hover))
           .cursor_pointer()
-          .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .tooltip("Open Agent alerts settings")
           // The ↗ button is the only affordance that opens the settings dialog.
           .on_click((_e, cx) => { try { cx?.stop_propagation?.(); } catch {} this.openSettings(); })
