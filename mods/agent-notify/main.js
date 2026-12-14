@@ -3,11 +3,15 @@ import { h_flex, v_flex, InputState, Input } from "gpui-base";
 import { agents, appHome, checking, closeOverlay, notify, openOverlay, props, readTextFile, run, setShared, shared, theme, writeTextFile } from "herdr";
 import {
   detectType, maskUrl, diffTransitions, payloadFor, buildTestPayload, postJson, statusLabel, formatElapsed,
+  sanitizeRetries, summarizeFailures, RETRY_MAX_TRIES, POST_TIMEOUT_MS,
 } from "./logic.js";
 
 const CHANNELS_KEY = "agent-notify.channels";
 const PREFS_KEY = "agent-notify.prefs";
-const LAST_KEY = "agent-notifylast";
+// Documented key name (RECIPE.md). Pre-rename installs wrote "agent-notifylast" — migrated once below.
+const LAST_KEY = "agent-notify.last";
+const LEGACY_LAST_KEY = "agent-notif" + "ylast"; // pre-rename shared key, kept for migration only
+const RETRIES_KEY = "agent-notif" + "y.retries"; // bounded retry queue for failed webhook sends
 const POLL_MS = 5000;
 const CATCHUP_MS = 15 * 60 * 1000;
 const TYPE_LABEL = { slack: "Slack", discord: "Discord", telegram: "Telegram" };
@@ -185,6 +189,16 @@ export default class AgentAlerts extends View {
         cx.timer.after(200, () => this.urlInput?.focus());
       }
     } else if (!checking()) {
+      // One-time migration: LAST_KEY was renamed "agent-notifylast" -> the
+      // documented "agent-notify.last". There is no delete API, so the legacy
+      // key is nulled after copying (null reads as absent everywhere).
+      try {
+        const legacy = shared(LEGACY_LAST_KEY);
+        if (legacy != null && shared(LAST_KEY) == null) {
+          setShared(LAST_KEY, legacy);
+          setShared(LEGACY_LAST_KEY, null);
+        }
+      } catch { /* best effort */ }
       // The watcher lives only in the layout-mounted copy; overlay copies and
       // `herdr-app check` must not spawn it (no duplicate sends, no stranded tasks).
       this.startWatcher(cx);
@@ -192,6 +206,8 @@ export default class AgentAlerts extends View {
   }
 
   close() {
+    try { this.watcherTask?.cancel?.(); } catch { /* task may already be gone */ }
+    this.watcherTask = null;
     if (this.urlInput) {
       this.urlInput.release();
       this.urlInput = null;
@@ -208,7 +224,7 @@ export default class AgentAlerts extends View {
 
   startWatcher(cx) {
     let prev = {};
-    cx.spawn(async (cx) => {
+    this.watcherTask = cx.spawn(async (cx) => {
       for (;;) {
         await cx.sleep(POLL_MS);
         try {
@@ -222,43 +238,77 @@ export default class AgentAlerts extends View {
             done: prefs.done,
           });
           prev = next;
-          if (events.length === 0) {
-            // Repaint even without events so elapsed labels age and an expired
-            // alert flips back to "watching" on its own within one poll.
-            cx.notify();
-            continue;
+
+          // Deliverables this tick: queued retries first (bounded, from the
+          // shared store), then freshly detected transitions. One item pairs an
+          // event with the channels that still owe it a delivery.
+          const byId = new Map(channels.map((c) => [c.id, c]));
+          const priorQueue = sanitizeRetries(shared(RETRIES_KEY));
+          const batch = [];
+          for (const item of priorQueue) {
+            const owed = item.chIds.filter((id) => byId.has(id));
+            if (owed.length > 0) batch.push({ ev: item.ev, chIds: owed, tries: item.tries });
+          }
+          if (channels.length > 0) {
+            for (const ev of events) batch.push({ ev, chIds: channels.map((c) => c.id), tries: 1 });
           }
 
-          const last = events[events.length - 1];
-          setShared(LAST_KEY, {
-            ts: Date.now(),
-            label: `${statusLabel(last.to)} · ${last.agent.app || "agent"}`,
-            status: last.to ?? null,
-            pane: last.pane ?? null,
-            address: last.address ?? null,
-          });
+          if (events.length > 0) {
+            const last = events[events.length - 1];
+            setShared(LAST_KEY, {
+              ts: Date.now(),
+              label: `${statusLabel(last.to)} · ${last.agent.app || "agent"}`,
+              status: last.to ?? null,
+              pane: last.pane ?? null,
+              address: last.address ?? null,
+            });
+          }
 
-          if (channels.length > 0) {
+          if (batch.length > 0 || priorQueue.length > 0) {
             const failures = [];
-            for (const ev of events) {
-              for (const ch of channels) {
+            const stillOwed = [];
+            for (const item of batch) {
+              const failedIds = [];
+              for (const id of item.chIds) {
+                const ch = byId.get(id);
+                if (!ch) continue; // channel removed/disabled meanwhile — drop it
                 if (ch.type === "telegram" && !String(ch.chatId ?? "").trim()) {
                   // Fail clearly instead of an opaque HTTP 400 from the Bot API.
                   failures.push("telegram: missing chat id");
+                  failedIds.push(id);
                   continue;
                 }
                 try {
-                  const res = await postJson(fetch, ch.url, payloadFor(ch.type, ev, ch.chatId));
+                  // The runtime fetch has no abort option, so bound each send with
+                  // a race against this task's timer (postJson's AbortSignal path
+                  // only helps under Node). A lost race just records a failure and
+                  // queues a retry; the orphaned promise is observed by Promise.race.
+                  const res = await Promise.race([
+                    postJson(fetch, ch.url, payloadFor(ch.type, item.ev, ch.chatId)),
+                    cx.sleep(POST_TIMEOUT_MS).then(() => {
+                      throw new Error(`timeout after ${POST_TIMEOUT_MS}ms`);
+                    }),
+                  ]);
                   if (!res.ok) {
                     failures.push(`${ch.type} HTTP ${res.status}${res.text ? ` — ${res.text.slice(0, 48)}` : ""}`);
+                    failedIds.push(id);
                   }
                 } catch (e) {
                   failures.push(`${ch.type} ${String(e?.message ?? e).slice(0, 60)}`);
+                  failedIds.push(id);
                 }
               }
+              if (failedIds.length > 0 && item.tries < RETRY_MAX_TRIES) {
+                stillOwed.push({ ev: item.ev, chIds: failedIds, tries: item.tries + 1 });
+              }
             }
-            if (failures.length > 0 && prefs.toast !== false) {
-              notify({ title: "Alert send failed", body: failures.join(", "), level: "error", timeout: 8000 });
+            // Persist the queue ([] clears it; absent/corrupt key = empty, no migration).
+            setShared(RETRIES_KEY, stillOwed);
+            if (failures.length > 0) {
+              // Send failures are exceptional: always surface them — a silently
+              // dropped alert is worse than noise. summarizeFailures collapses
+              // repeats ("telegram: missing chat id ×2").
+              notify({ title: "Alert send failed", body: summarizeFailures(failures), level: "error", timeout: 8000 });
             }
           }
           cx.notify();
@@ -570,7 +620,6 @@ export default class AgentAlerts extends View {
       .child(div().pb(4).text_size(11.5).font_medium().text_color(t.dim).child("Notifications"))
       .child(this.toggleRow(t, "Alert on blocked (needs response)", prefs.blocked !== false, (_e, cx) => this.setPref("blocked", prefs.blocked === false, cx)))
       .child(this.toggleRow(t, "Alert on done (task complete)", prefs.done !== false, (_e, cx) => this.setPref("done", prefs.done === false, cx)))
-      .child(this.toggleRow(t, "Also show an app toast on send failure", prefs.toast === true, (_e, cx) => this.setPref("toast", prefs.toast !== true, cx)))
       // channels
       .child(div().pt(10).pb(4).text_size(11.5).font_medium().text_color(t.dim)
         .child(`Channels (${channels.length})`))

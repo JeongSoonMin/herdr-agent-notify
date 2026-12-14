@@ -218,14 +218,67 @@ export function payloadFor(type, ev, chatId) {
   return buildSlackPayload(ev);
 }
 
-/** POST JSON via an injected fetch implementation (so tests can use Node's). */
+/** Per-request webhook timeout. A hung endpoint must not stall the alert loop. */
+export const POST_TIMEOUT_MS = 10_000;
+
+/** POST JSON via an injected fetch implementation (so tests can use Node's).
+ *  Bounded by an abort signal (~10 s) so one unreachable endpoint cannot hang
+ *  the caller's whole send loop; runtimes without AbortSignal.timeout simply
+ *  send unbounded (same behaviour as before). */
 export async function postJson(fetchImpl, url, payload) {
+  let signal;
+  try {
+    if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+      signal = AbortSignal.timeout(POST_TIMEOUT_MS);
+    }
+  } catch { /* no abort support — fall through unbounded */ }
   const res = await fetchImpl(url, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(payload),
+    ...(signal ? { signal } : {}),
   });
   let text = "";
   try { text = await res.text(); } catch { /* empty body is fine */ }
   return { ok: Boolean(res.ok), status: res.status, text };
+}
+
+// ------------------------------------------------------------ retry queue
+// Failed webhook deliveries are kept in the shared store under agent-notify.retries
+// and re-sent on following watcher polls. Absent/corrupt key = empty queue, so no
+// migration is needed when this lands.
+
+/** Max delivery attempts per queued event (the first failed send counts as 1). */
+export const RETRY_MAX_TRIES = 3;
+/** Hard cap on queued items; oldest are evicted first. */
+export const RETRY_MAX_ITEMS = 12;
+
+/** Validate one queue item coming from the (untrusted) shared store. */
+function sanitizeRetryItem(v) {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const ev = v.ev;
+  if (!ev || typeof ev !== "object" || Array.isArray(ev)) return null;
+  const chIds = Array.isArray(v.chIds) ? v.chIds.filter((id) => typeof id === "string") : [];
+  if (chIds.length === 0) return null;
+  const tries = Number.isFinite(v.tries) && v.tries >= 1 ? Math.floor(v.tries) : 1;
+  return { ev, chIds: [...new Set(chIds)], tries };
+}
+
+/** Shared-store value -> bounded list of valid retry items ([] when absent/corrupt). */
+export function sanitizeRetries(v) {
+  if (!Array.isArray(v)) return [];
+  const out = [];
+  for (const item of v) {
+    const clean = sanitizeRetryItem(item);
+    if (clean) out.push(clean);
+  }
+  // Newest last; keep at most RETRY_MAX_ITEMS (evict oldest on overflow).
+  return out.slice(-RETRY_MAX_ITEMS);
+}
+
+/** Collapse duplicate failure messages for the toast body: "msg" / "msg ×3". */
+export function summarizeFailures(messages) {
+  const counts = new Map();
+  for (const m of messages ?? []) counts.set(m, (counts.get(m) ?? 0) + 1);
+  return [...counts.entries()].map(([m, n]) => (n > 1 ? `${m} ×${n}` : m)).join(", ");
 }
