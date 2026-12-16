@@ -1,6 +1,6 @@
 # Agent Alerts
 
-A Herdr sidebar mod (`mods/agent-notify/`) that watches agent statuses and pushes Slack/Discord/Telegram alerts when an agent needs your answer (`blocked`) or finishes a task (`done`). Configured entirely by pasting webhook URLs into a settings dialog; channels and preferences persist in Herdr shared state, with a mirror + disk backup layer so they survive shared-store key loss.
+Slack, Discord and Telegram alerts for your Herdr agents: get pinged the moment an agent needs your answer or finishes its task, even when you have stepped away from the window. Everything is set up by pasting a webhook URL into the chip's settings dialog, and your channels, chat IDs and alert preferences are remembered across restarts.
 
 ![Agent Alerts settings](preview.png)
 
