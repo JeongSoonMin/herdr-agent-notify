@@ -36,7 +36,7 @@ Ask your agent inside Herdr:
 - **Channel registration by paste.** Open the dialog from the sidebar chip or the command palette, paste a webhook URL: Slack (`hooks.slack.com/services/…`), Discord (`discord.com/api/webhooks/…`) and Telegram (`api.telegram.org/bot…/sendMessage`, plus its Chat ID — the form asks for it) are auto-detected from the host. URLs are masked in the UI (host + token tail; click to reveal the full URL), and each channel row has enable/disable, **Test** (inline result), **Copy** and **Delete** buttons.
 - **Platform-native payloads.** Slack gets mrkdwn text; Discord gets a color-coded embed (orange = blocked, green = done); Telegram gets an HTML-formatted bot message — each carrying the agent's app, space/tab and terminal title.
 - **Persistent settings.** Channels, toggles and the last-alert label live in Herdr shared state (`agent-notify.channels`, `agent-notify.prefs`, `agent-notify.last`) — they survive restarts, and a module mirror plus a disk backup under `data/agent-notify/` restore them automatically if Herdr's shared store ever drops the keys (observed under concurrent writes).
-- **Failure toast (optional).** If a webhook send fails, an app-level toast lists the failures; disable it in settings.
+- **Failure toast & retries.** If a webhook send fails, an app-level toast always lists the failures (a silently dropped alert is worse than noise), and the failed delivery is queued in shared state and re-sent on later polls — up to 3 attempts per event, 12 queued events max.
 
 ## Configuration
 
@@ -44,21 +44,21 @@ Ask your agent inside Herdr:
 |---|---|---|
 | Notify on `blocked` | on | Alert when an agent waits for input/permission |
 | Notify on `done` | on | Alert when an agent finishes |
-| Toast on send failure | off | Also show an in-app toast when a webhook call fails |
 
 ## Notes & Limitations
 
 - The watcher runs **inside the Herdr app process** — alerts only fire while Herdr is running.
+- **One sender per app.** Several layout copies can be mounted at once; a shared-store lease elects a single watcher, so a transition is never sent twice and the retry queue is never raced. A copy that closes hands the lease over immediately; a crashed one is replaced within a minute.
 - Statuses come from the app's agent list (`agents()`): terminals report via OSC 7501 or are tracked as app agents; plain shells without a status never alert.
 - Webhook URLs are stored in plaintext in `~/.config/herdr-app/shared.json` (Herdr's shared state) and backed up to `~/.config/herdr-app/data/agent-notify/channels.json` — treat them like any other token. The UI masks them, but anyone with file access can read them.
 - Slack, Discord and Telegram are supported out of the box. Another provider (ntfy, Bark, MS Teams…) = one `detectType` branch + one payload builder (+ extra per-channel fields if the service needs them) in `logic.js`.
 
 ## Development
 
-`mods/agent-notify/logic.js` is pure ES module logic (no Herdr imports) — detection, diffing and payload building are unit-testable with plain Node:
+`mods/agent-notify/logic.js` is pure ES module logic (no Herdr imports) — detection, diffing, payload building and the retry-queue sanitizer are unit-testable with plain Node:
 
-```js
-import { detectType, diffTransitions, buildSlackPayload } from "./logic.js";
+```sh
+node --test tests/   # or: npm test
 ```
 
 `main.js` holds the gpui-kit View (sidebar chip + settings dialog) and the `cx.spawn` polling loop. After any edit, run `herdr-app check mods/agent-notify` — saving a broken file keeps the previous version running but flags it in `herdr-app status`.

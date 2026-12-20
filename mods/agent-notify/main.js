@@ -15,6 +15,15 @@ const RETRIES_KEY = "agent-notif" + "y.retries"; // bounded retry queue for fail
 const POLL_MS = 5000;
 const CATCHUP_MS = 15 * 60 * 1000;
 const TYPE_LABEL = { slack: "Slack", discord: "Discord", telegram: "Telegram" };
+// Watcher leader election: several copies of this mod can be mounted at once
+// (two layouts, or a panel plus a block) and each copy's watcher would send the
+// same transition and race on the retry queue. Only the shared-lease holder
+// watches. setShared re-renders every mod, so the heartbeat is deliberately
+// infrequent; a holder that dies uncleanly leaves a lease that goes stale after
+// LEASE_TTL_MS and another copy claims it.
+const LEASE_KEY = "agent-notif" + "y.watcher";
+const LEASE_TTL_MS = 60_000;
+const LEASE_HEARTBEAT_MS = 20_000;
 
 // Module scope is shared by every copy of this version (and dies on reload):
 // a live mirror lets any copy self-heal the channels key if the store loses it.
@@ -24,11 +33,24 @@ let channelMirror = null;
 // concurrent writes (reproduced live 2026-12-11), so keep a copy in
 // data/agent-notify/channels.json and restore from it whenever the store comes up
 // empty. Survives hot reloads and app restarts, unlike the module-scope mirror.
+// The paths resolve lazily: appHome() is a host call and module scope must stay
+// side-effect free (keep host calls out of module top level), so nothing here
+// runs before init/save.
 let BACKUP_FILE = null;
-try { BACKUP_FILE = `${appHome()}/data/agent-notify/channels.json`; } catch { /* no backup path */ }
+let PREFS_BACKUP_FILE = null;
+let backupPathsReady = false;
+function ensureBackupPaths() {
+  if (backupPathsReady) return;
+  backupPathsReady = true;
+  try {
+    BACKUP_FILE = `${appHome()}/data/agent-notify/channels.json`;
+    PREFS_BACKUP_FILE = `${BACKUP_FILE.replace(/channels\.json$/, "prefs.json")}`;
+  } catch { /* no backup path */ }
+}
 let backupLast = null; // last content we wrote, used as the CAS "expected" value
 
 function saveBackup(channels) {
+  ensureBackupPaths();
   if (!BACKUP_FILE) return;
   const text = JSON.stringify(channels, null, 1);
   Promise.resolve()
@@ -44,11 +66,11 @@ function saveBackup(channels) {
 
 // Prefs get the same treatment — the store drops these keys too (reproduced live:
 // a PREF write was gone from reads 12ms later), so mirror + back them up as well.
-const PREFS_BACKUP_FILE = BACKUP_FILE ? BACKUP_FILE.replace(/channels\.json$/, "prefs.json") : null;
 let prefsMirror = null;
 let prefsLast = null;
 
 function savePrefsBackup(prefs) {
+  ensureBackupPaths();
   if (!PREFS_BACKUP_FILE) return;
   const text = JSON.stringify(prefs, null, 1);
   Promise.resolve()
@@ -85,13 +107,13 @@ function saveChannels(list) {
 
 // The shared store has been observed mixing values across this mod's keys (a channels
 // array showed up under the prefs key, live 2026-12-12), so never trust a raw read:
-// keep only the three known boolean prefs.
+// keep only the two known boolean prefs. Send-failure toasts are unconditional
+// (a silently dropped alert is worse than noise) — there is no toast preference.
 function sanitizePrefs(v) {
   if (!v || typeof v !== "object" || Array.isArray(v)) return null;
   const out = {};
   if (typeof v.blocked === "boolean") out.blocked = v.blocked;
   if (typeof v.done === "boolean") out.done = v.done;
-  if (typeof v.toast === "boolean") out.toast = v.toast;
   return out;
 }
 
@@ -99,14 +121,14 @@ function getPrefs() {
   const clean = sanitizePrefs(shared(PREFS_KEY));
   if (clean && Object.keys(clean).length > 0) {
     prefsMirror = clean;
-    return { blocked: true, done: true, toast: false, ...clean };
+    return { blocked: true, done: true, ...clean };
   }
   // Store lost or corrupted the key: fall back to the module mirror so toggles stick.
   const m = sanitizePrefs(prefsMirror);
   if (m && Object.keys(m).length > 0) {
-    return { blocked: true, done: true, toast: false, ...m }; // no heal-write: avoid churn against a broken store
+    return { blocked: true, done: true, ...m }; // no heal-write: avoid churn against a broken store
   }
-  return { blocked: true, done: true, toast: false };
+  return { blocked: true, done: true };
 }
 
 function newId() {
@@ -118,6 +140,7 @@ export default class AgentAlerts extends View {
     this.p = props() ?? {};
     this.isOverlay = Boolean(this.p.overlay);
     // L2: if the shared store lost our channels/prefs but the disk backups have them, restore.
+    if (!checking()) ensureBackupPaths();
     if (!checking() && BACKUP_FILE) {
       cx.spawn(async (scx) => {
         let changed = false;
@@ -132,6 +155,9 @@ export default class AgentAlerts extends View {
               if (curOk.length === 0) { // store missing or corrupted
                 channelMirror = parsed;
                 setShared(CHANNELS_KEY, parsed);
+                // Restored telegram channels need their chat-id inputs before
+                // the next render — render never creates InputStates.
+                if (this.isOverlay) for (const ch of parsed) this.ensureChatInput(ch);
                 changed = true;
               }
             }
@@ -171,7 +197,7 @@ export default class AgentAlerts extends View {
         this.addError = "";
         cx.notify();
       });
-      this.urlInput.on("submit", () => this.addChannel());
+      this.urlInput.on("submit", (_e, cx) => this.addChannel(cx));
       // Telegram channels need a chat id next to the bot URL — second field in the add form.
       this.chatIdInput = InputState.new({
         value: "",
@@ -183,6 +209,10 @@ export default class AgentAlerts extends View {
         this.addError = "";
         cx.notify();
       });
+      // Telegram chat-id inputs are created here (init), in the disk-restore
+      // path and in addChannel — never inside render (InputState.new needs a
+      // live host call).
+      for (const ch of getChannels()) this.ensureChatInput(ch);
       this.handle = cx.focus_handle();
       if (!checking()) {
         this.urlInput.focus();
@@ -200,7 +230,9 @@ export default class AgentAlerts extends View {
         }
       } catch { /* best effort */ }
       // The watcher lives only in the layout-mounted copy; overlay copies and
-      // `herdr-app check` must not spawn it (no duplicate sends, no stranded tasks).
+      // `herdr-app check` must not spawn it (no stranded tasks). When several
+      // layout copies are mounted at once, the shared lease in startWatcher
+      // elects a single sender — no duplicate webhooks.
       this.startWatcher(cx);
     }
   }
@@ -208,6 +240,12 @@ export default class AgentAlerts extends View {
   close() {
     try { this.watcherTask?.cancel?.(); } catch { /* task may already be gone */ }
     this.watcherTask = null;
+    if (this.leaseId) {
+      // Hand the lease over at once so another mounted copy takes over on its
+      // next tick instead of waiting out the TTL.
+      try { setShared(LEASE_KEY, null); } catch { /* app quitting */ }
+      this.leaseId = null;
+    }
     if (this.urlInput) {
       this.urlInput.release();
       this.urlInput = null;
@@ -224,10 +262,37 @@ export default class AgentAlerts extends View {
 
   startWatcher(cx) {
     let prev = {};
+    this.leaseId = null;
+    this.leaseBeat = 0;
     this.watcherTask = cx.spawn(async (cx) => {
       for (;;) {
         await cx.sleep(POLL_MS);
         try {
+          // Leader election (see LEASE_KEY above): stand down when another copy
+          // holds a fresh lease, claim a stale one, and heartbeat while holding.
+          const now = Date.now();
+          const lease = shared(LEASE_KEY);
+          if (this.leaseId && lease?.id !== this.leaseId) {
+            this.leaseId = null; // another copy claimed — stand down
+            prev = {};
+            continue;
+          }
+          if (!this.leaseId) {
+            const stale = !lease || typeof lease.ts !== "number" || now - lease.ts > LEASE_TTL_MS;
+            if (!stale) continue;
+            this.leaseId = `w${now.toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+            this.leaseBeat = now;
+            setShared(LEASE_KEY, { id: this.leaseId, ts: now });
+            prev = {};
+            // Two copies claiming at once: last write wins. Skip this tick so the
+            // race settles — the loser sees the foreign id above and stands down.
+            continue;
+          }
+          if (now - this.leaseBeat >= LEASE_HEARTBEAT_MS) {
+            this.leaseBeat = now;
+            setShared(LEASE_KEY, { id: this.leaseId, ts: now });
+          }
+
           const prefs = getPrefs();
           const channels = getChannels().filter((c) => c.enabled !== false);
           const list = agents();
@@ -272,6 +337,13 @@ export default class AgentAlerts extends View {
               for (const id of item.chIds) {
                 const ch = byId.get(id);
                 if (!ch) continue; // channel removed/disabled meanwhile — drop it
+                if (!detectType(ch.url)) {
+                  // The shared store has been observed mixing values across keys —
+                  // never POST to a URL that no longer has a webhook shape.
+                  failures.push(`${ch.type}: URL no longer valid`);
+                  failedIds.push(id);
+                  continue;
+                }
                 if (ch.type === "telegram" && !String(ch.chatId ?? "").trim()) {
                   // Fail clearly instead of an opaque HTTP 400 from the Bot API.
                   failures.push("telegram: missing chat id");
@@ -327,12 +399,18 @@ export default class AgentAlerts extends View {
     openOverlay({ mod: "agent-notify", kind: "dialog", width: 480, height: 560 });
   }
 
-  addChannel() {
+  addChannel(cx) {
+    const fail = (message) => {
+      // The dialog copy has no watcher to re-render it — without an explicit
+      // notify the error would never appear on screen.
+      this.addError = message;
+      try { cx?.notify(); } catch { /* view gone */ }
+    };
     const url = (this.urlText ?? "").trim();
     if (!url) return;
     const type = detectType(url);
     if (!type) {
-      this.addError = "Not a valid https Slack, Discord or Telegram webhook URL.";
+      fail("Not a valid https Slack, Discord or Telegram webhook URL.");
       return;
     }
     let chatId = "";
@@ -340,24 +418,38 @@ export default class AgentAlerts extends View {
       // The bot URL alone can't address a chat — the id is part of the record.
       chatId = (this.chatIdText ?? "").trim();
       if (!chatId) {
-        this.addError = "Telegram also needs a Chat ID (open your chat with the bot, then ask @userinfobot for its id).";
+        fail("Telegram also needs a Chat ID (open your chat with the bot, then ask @userinfobot for its id).");
         return;
       }
     }
     const channels = getChannels();
     if (channels.some((c) => c.url === url)) {
-      this.addError = "This URL is already registered.";
+      fail("This URL is already registered.");
       return;
     }
     const rec = { id: newId(), type, url, enabled: true };
     if (type === "telegram") rec.chatId = chatId;
     channels.push(rec);
     saveChannels(channels);
+    // InputState.new belongs in init/event handlers, never in render — the
+    // telegram row's chat-id input is created here (and in init/restore).
+    if (type === "telegram") this.ensureChatInput(rec);
     this.urlInput?.set_value("");
     this.urlText = "";
     this.chatIdInput?.set_value("");
     this.chatIdText = "";
     this.addError = "";
+  }
+
+  /** Create (once) the inline telegram chat-id input for a channel. */
+  ensureChatInput(ch) {
+    if (!ch || ch.type !== "telegram") return null;
+    this.chatInputs = this.chatInputs ?? {};
+    if (this.chatInputs[ch.id]) return this.chatInputs[ch.id];
+    const inp = InputState.new({ value: String(ch.chatId ?? ""), placeholder: "Chat ID — Enter to save" });
+    inp.on("submit", () => this.setChatId(ch.id));
+    this.chatInputs[ch.id] = inp;
+    return inp;
   }
 
   removeChannel(id) {
@@ -385,7 +477,14 @@ export default class AgentAlerts extends View {
     if (!ch) return;
     this.testState[id] = { ok: null, msg: "Sending…" };
     try {
-      const res = await postJson(fetch, ch.url, buildTestPayload(ch.type, ch.chatId));
+      // The same bounded race as the watcher's sends: the runtime fetch has no
+      // abort option, so a black-hole endpoint must not leave "Sending…" forever.
+      const res = await Promise.race([
+        postJson(fetch, ch.url, buildTestPayload(ch.type, ch.chatId)),
+        acx.sleep(POST_TIMEOUT_MS).then(() => {
+          throw new Error(`timeout after ${POST_TIMEOUT_MS}ms`);
+        }),
+      ]);
       this.testState[id] = res.ok
         ? { ok: true, msg: `OK (HTTP ${res.status})` }
         : { ok: false, msg: `Failed (HTTP ${res.status})${res.text ? ` — ${res.text.slice(0, 60)}` : ""}` };
@@ -575,20 +674,22 @@ export default class AgentAlerts extends View {
           .child(this.button(t, `aa-copy-${ch.id}`, this.copiedId === ch.id ? "Copied" : "Copy", false, (_e, cx) => self.copyUrl(ch.id, ch.url, cx), true))
           .child(this.button(t, `aa-del-${ch.id}`, "Delete", false, (_e, cx) => { self.removeChannel(ch.id); try { cx.notify(); } catch {} }, true)))
         // Telegram rows carry a chat id: editable inline (Enter commits), red border when missing.
+        // The InputState is created in init/restore/addChannel (never in render —
+        // InputState.new needs a live host call); a channel that somehow has no
+        // input degrades to read-only text instead of crashing the dialog.
         .when(ch.type === "telegram", (el) => {
-          self.chatInputs = self.chatInputs ?? {};
-          if (!self.chatInputs[ch.id]) {
-            const inp = InputState.new({ value: String(ch.chatId ?? ""), placeholder: "Chat ID — Enter to save" });
-            inp.on("submit", () => self.setChatId(ch.id));
-            self.chatInputs[ch.id] = inp;
-          }
+          const inp = self.chatInputs?.[ch.id];
           return el.child(h_flex().gap(6).items_center()
             .child(div().text_size(10).text_color(t.dim).child("Chat ID"))
-            .child(Input.new(self.chatInputs[ch.id])
-              .h(26).flex_1().px(8).rounded(7).border_1()
-              .border_color(String(ch.chatId ?? "").trim() ? t.input : t.blocked)
-              .bg(t.background)
-              .text_size(11)));
+            .child(inp
+              ? Input.new(inp)
+                  .h(26).flex_1().px(8).rounded(7).border_1()
+                  .border_color(String(ch.chatId ?? "").trim() ? t.input : t.blocked)
+                  .bg(t.background)
+                  .text_size(11)
+              : div().flex_1().h(26).px(8).rounded(7).text_size(11)
+                  .text_color(String(ch.chatId ?? "").trim() ? t.dim : t.blocked)
+                  .child(String(ch.chatId ?? "").trim() || "missing — reopen settings")));
         })
         .when(Boolean(ts?.msg), (el) => el.child(
           div().text_size(10).text_color(ts.ok === true ? t.done : ts.ok === false ? t.blocked : t.dim)
@@ -601,7 +702,9 @@ export default class AgentAlerts extends View {
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key === "escape") {
-          if (p.overlay) closeOverlay(p.overlay);
+          // Esc may also close the dialog host-side; a second close on a gone
+          // overlay throws — the first one wins either way.
+          if (p.overlay) { try { closeOverlay(p.overlay); } catch { /* already closed */ } }
           cx.stop_propagation();
         }
       })
@@ -613,7 +716,7 @@ export default class AgentAlerts extends View {
       // header
       .child(h_flex().items_center()
         .child(div().flex_1().text_size(14.5).font_semibold().child("Agent alerts"))
-        .child(this.button(t, "aa-close", "Close", false, () => { if (p.overlay) closeOverlay(p.overlay); }, true)))
+        .child(this.button(t, "aa-close", "Close", false, () => { if (p.overlay) { try { closeOverlay(p.overlay); } catch { /* already closed */ } } }, true)))
       .child(div().pt(4).pb(8).text_size(10.5).text_color(t.dim)
         .child("Sends to your channels when an agent needs a response or finishes a task. Watches while the Herdr app is running."))
       // prefs
@@ -652,7 +755,7 @@ export default class AgentAlerts extends View {
             ? `Detected: ${TYPE_LABEL[detected] ?? detected} webhook`
             : "Slack, Discord and Telegram are auto-detected from the URL host.")))
       .child(h_flex().pt(10).justify_end()
-        .child(this.button(t, "aa-add", "Add", true, () => this.addChannel())));
+        .child(this.button(t, "aa-add", "Add", true, (_e, cx) => this.addChannel(cx))));
   }
 
   render() {

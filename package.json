@@ -1,0 +1,10 @@
+{
+  "name": "herdr-agent-notify",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Slack/Discord/Telegram webhook alerts for Herdr agents (mod source of truth).",
+  "scripts": {
+    "test": "node --test tests/"
+  }
+}

@@ -1,5 +1,10 @@
 {
   "place": "none",
+  "overlay": {
+    "kind": "dialog",
+    "width": 480,
+    "height": 560
+  },
   "palette": [
     {
       "title": "Agent alerts settings",
