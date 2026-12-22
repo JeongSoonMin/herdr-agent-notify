@@ -2,7 +2,9 @@
 
 Slack / Discord / Telegram alerts for [Herdr](https://herdr.dev) agents: get pinged the moment an agent **needs your answer** (`blocked`) or **finishes its task** (`done`) — straight from a sidebar chip you configure with pasted webhook URLs.
 
-![Agent Alerts settings](preview.png)
+![Agent Alerts intro card](preview.png)
+
+*The image above is the intro card — headline, feature pills and a live screenshot — and the preview the Herdr gallery shows.*
 
 ## Quick Install (via Herdr Agent)
 
