@@ -586,7 +586,6 @@ export default class AgentAlerts extends View {
     return h_flex()
       .id("agent-notify-chip")
       .size_full()
-      .min_h(35)
       .px(12)
       .items_center()
       .justify_between()

@@ -6,7 +6,7 @@ Slack, Discord and Telegram alerts for your Herdr agents: get pinged the moment 
 
 ## What you see
 
-- **Sidebar chip (~35px single-row panel):** one flex row — `justify_between`, `px(12)`, vertically centered, gap 6, rounded corners 6, min height 35; base text is the theme's dim foreground at `11.5px` medium:
+- **Sidebar chip (single-row panel, fills its block slot):** one flex row — `size_full`, `justify_between`, `px(12)`, vertically centered, gap 6, rounded corners 6; base text is the theme's dim foreground at `11.5px` medium:
   - **Status square:** a 6×6 block with radius-3 rounding on the left — accent color (`ansi2`) when at least one channel is enabled, otherwise dim; on/off state at a glance.
   - **Title + summary badge:** `"Agent alerts"` followed by a truncating `11px` badge: while an alert is fresh (within `CATCHUP_MS`, i.e. 15 minutes of the last transition) it reads `<status> · <app> · <elapsed>` (e.g. `Task done · hermes · 2m ago`) in the muted color; otherwise plain `watching` or `off`.
   - **↗ button:** a ghost icon button on the right — height 20px, `px(6)`, radius-5 rounding, an `11px` glyph, tooltip "Open Agent alerts settings". It is the only entry point to the detail dialog.
